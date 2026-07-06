@@ -220,15 +220,59 @@ async fn bind_listener(daemon_addr: &str) -> Result<TcpListener> {
         return Err(OxmgrError::DaemonAlreadyRunning.into());
     }
 
-    TcpListener::bind(daemon_addr)
+    let listener = TcpListener::bind(daemon_addr)
         .await
-        .with_context(|| format!("failed to bind daemon endpoint at {daemon_addr}"))
+        .with_context(|| format!("failed to bind daemon endpoint at {daemon_addr}"))?;
+    disable_socket_inheritance(&listener)
+        .context("failed to make daemon listener non-inheritable")?;
+    Ok(listener)
 }
 
 async fn bind_api_listener(api_addr: &str) -> Result<TcpListener> {
-    TcpListener::bind(api_addr)
+    let listener = TcpListener::bind(api_addr)
         .await
-        .with_context(|| format!("failed to bind webhook API endpoint at {api_addr}"))
+        .with_context(|| format!("failed to bind webhook API endpoint at {api_addr}"))?;
+    disable_socket_inheritance(&listener)
+        .context("failed to make webhook API listener non-inheritable")?;
+    Ok(listener)
+}
+
+/// Prevents the daemon's listening socket from being inherited by managed child
+/// processes.
+///
+/// On Windows, managed children are spawned with `bInheritHandles = TRUE` (this
+/// is required so their stdout/stderr pipes reach the daemon). By default that
+/// also duplicates every *inheritable* handle in the daemon — including its
+/// listening TCP sockets — into each child. When the daemon later dies, any
+/// surviving child keeps the daemon port bound in the LISTEN state, so the next
+/// daemon cannot `bind()` (WSAEADDRINUSE), exits immediately, and every
+/// subsequent `oxmgr` command wedges with "daemon did not become ready in time".
+///
+/// Clearing `HANDLE_FLAG_INHERIT` on the listener keeps it out of children, so
+/// the port is released as soon as the daemon process exits and a fresh daemon
+/// can rebind cleanly. This must run *before* any child is spawned.
+///
+/// On Unix this is a no-op: sockets are created `SOCK_CLOEXEC`, so they are
+/// never inherited across `exec`.
+#[cfg(windows)]
+fn disable_socket_inheritance(listener: &TcpListener) -> Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+
+    let handle = listener.as_raw_socket() as HANDLE;
+    // SAFETY: `handle` is a live socket handle owned by `listener` for the whole
+    // duration of this call; `SetHandleInformation` only reads it.
+    let result = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+    if result == 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("SetHandleInformation(HANDLE_FLAG_INHERIT, 0) failed");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn disable_socket_inheritance(_listener: &TcpListener) -> Result<()> {
+    Ok(())
 }
 
 async fn handle_client(
